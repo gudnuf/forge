@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: launch-agent <identity> <discord-channel-id> [--server <workspace-name>]"
+  echo ""
+  echo "Launch a Claude Code agent with Mercury + Discord configured."
+  echo ""
+  echo "Arguments:"
+  echo "  identity           Mercury identity (e.g. keeper:damsac, worker:auth)"
+  echo "  discord-channel-id Discord channel ID to bind to"
+  echo ""
+  echo "Options:"
+  echo "  --server NAME      Workspace name (defaults to first available)"
+  exit 1
+}
+
+[[ $# -lt 2 ]] && usage
+
+IDENTITY="$1"
+CHANNEL_ID="$2"
+SERVER=""
+
+shift 2
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --server)
+      [[ $# -lt 2 ]] && usage
+      SERVER="$2"
+      shift 2
+      ;;
+    -h|--help) usage ;;
+    *) echo "Unknown option: $1"; usage ;;
+  esac
+done
+
+FORGE_BASE="${FORGE_BASE:-/srv/forge}"
+
+# Default to first workspace if not specified
+if [[ -z "$SERVER" ]]; then
+  SERVER=$(ls "$FORGE_BASE/servers/" 2>/dev/null | head -1)
+  if [[ -z "$SERVER" ]]; then
+    echo "Error: no workspaces found in $FORGE_BASE/servers/"
+    exit 1
+  fi
+fi
+
+SERVER_DIR="$FORGE_BASE/servers/$SERVER"
+if [[ ! -d "$SERVER_DIR" ]]; then
+  echo "Error: workspace '$SERVER' not found at $SERVER_DIR"
+  exit 1
+fi
+
+# Create agent state directory
+STATE_DIR="$SERVER_DIR/agents/$IDENTITY"
+mkdir -p "$STATE_DIR"
+
+# Copy bot token if available
+TOKEN_FILE="$SERVER_DIR/.discord-bot-token"
+if [[ -f "$TOKEN_FILE" ]] || [[ -L "$TOKEN_FILE" ]]; then
+  install -m 0600 "$(readlink -f "$TOKEN_FILE")" "$STATE_DIR/.bot-token"
+else
+  echo "Warning: no bot token found at $TOKEN_FILE"
+fi
+
+# Write access.json — allow the specified channel
+jq -n \
+  --arg channel "$CHANNEL_ID" \
+  '{ channels: { ($channel): { allow: true } }, defaultPolicy: "ignore" }' \
+  > "$STATE_DIR/access.json"
+
+# Subscribe to Mercury channels
+mercury subscribe --as "$IDENTITY" --channel status
+mercury subscribe --as "$IDENTITY" --channel "$IDENTITY"
+
+# Announce
+mercury send --as "$IDENTITY" --to status "online, server=$SERVER channel=$CHANNEL_ID"
+
+echo "Launching agent: $IDENTITY (server=$SERVER)"
+
+# Launch Claude Code with Discord state configured
+export DISCORD_STATE_DIR="$STATE_DIR"
+exec claude
